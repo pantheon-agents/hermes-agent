@@ -60,6 +60,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 # Sentinel returned by _resolve_request_profile when a /p/<profile>/ prefix
 # names a profile this gateway does not serve (→ 404). Distinct from None
@@ -1561,6 +1562,30 @@ class APIServerAdapter(BasePlatformAdapter):
         self._admin_inventory_ro: bool = _coerce_request_bool(
             extra.get("admin_inventory_ro"), default=False
         )
+        federation_config = extra.get("federation")
+        self._federation_config: Dict[str, Any] = (
+            dict(federation_config) if isinstance(federation_config, dict) else {}
+        )
+        self._agent_federation_enabled: bool = _coerce_request_bool(
+            self._federation_config.get("enabled"), default=False
+        )
+        self._federation_registry = None
+        self._federation_store = None
+        if self._agent_federation_enabled:
+            try:
+                from gateway.federation import FederationRegistry, FederationRunStore
+                from hermes_constants import get_hermes_home
+
+                self._federation_registry = FederationRegistry(self._federation_config)
+                self._federation_store = FederationRunStore(
+                    get_hermes_home() / "state" / "federated_agent_runs.db"
+                )
+            except Exception as exc:
+                self._agent_federation_enabled = False
+                logger.error(
+                    "Invalid gateway.api_server.federation configuration; disabling federation: %s",
+                    exc,
+                )
         self._app: Optional["web.Application"] = None
         self._runner: Optional["web.AppRunner"] = None
         self._site: Optional["web.TCPSite"] = None
@@ -2288,6 +2313,10 @@ class APIServerAdapter(BasePlatformAdapter):
             ("POST", "/v1/runs/{run_id}/approval", self._handle_run_approval),
             ("POST", "/v1/runs/{run_id}/steer", self._handle_steer_run),
             ("POST", "/v1/runs/{run_id}/stop", self._handle_stop_run),
+            ("POST", "/v1/agent-runs", self._handle_agent_runs),
+            ("GET", "/v1/agent-runs/{run_id}", self._handle_get_agent_run),
+            ("GET", "/v1/agent-runs/{run_id}/events", self._handle_agent_run_events),
+            ("POST", "/v1/agent-runs/{run_id}/stop", self._handle_stop_agent_run),
             # Control Plane Admin API
             ("GET", "/v1/admin/profiles", self._handle_admin_list_profiles),
             ("POST", "/v1/admin/profiles", self._handle_admin_create_update_profile),
@@ -3356,6 +3385,10 @@ class APIServerAdapter(BasePlatformAdapter):
         if auth_err:
             return auth_err
 
+        central_federation_available = (
+            self._agent_federation_enabled and not _api_request_profile.get()
+        )
+
         return web.json_response({
             "object": "hermes.api_server.capabilities",
             "platform": "hermes-agent",
@@ -3395,6 +3428,11 @@ class APIServerAdapter(BasePlatformAdapter):
                 "session_model_lock": True,
                 "admin_config_rw": self._admin_config_rw,
                 "admin_inventory_ro": self._admin_inventory_ro,
+                "agent_federation": central_federation_available,
+                **({
+                    "agent_run_idempotency": "caller+command",
+                    "agent_run_no_fallback": True,
+                } if central_federation_available else {}),
                 "jobs_admin": False,
                 "memory_write_api": False,
                 "skills_api": True,
@@ -3462,6 +3500,12 @@ class APIServerAdapter(BasePlatformAdapter):
                     "method": "GET",
                     "path": "/v1/artifacts/download/{artifact_id}",
                 },
+                **({
+                    "agent_runs": {"method": "POST", "path": "/v1/agent-runs"},
+                    "agent_run_status": {"method": "GET", "path": "/v1/agent-runs/{run_id}"},
+                    "agent_run_events": {"method": "GET", "path": "/v1/agent-runs/{run_id}/events"},
+                    "agent_run_stop": {"method": "POST", "path": "/v1/agent-runs/{run_id}/stop"},
+                } if central_federation_available else {}),
                 **({
                     "admin_profiles": {"method": "GET", "path": "/v1/admin/profiles"},
                     "admin_profile_create_update": {"method": "PUT", "path": "/v1/admin/profiles/{profile}"},
@@ -7554,6 +7598,588 @@ class APIServerAdapter(BasePlatformAdapter):
             self._inflight_agent_runs -= 1
 
     # ------------------------------------------------------------------
+    # /v1/agent-runs — central logical-agent federation
+    # ------------------------------------------------------------------
+
+    def _agent_federation_gate(self, request: "web.Request") -> Optional["web.Response"]:
+        # Federation is a central-listener capability. The API server mirrors
+        # native routes under /p/<profile>/ for multiplex clients, but a named
+        # profile token must never gain authority over the central run map.
+        if _api_request_profile.get():
+            return self._federation_error(
+                "Central agent federation is unavailable on profile-prefixed routes.",
+                code="agent_federation_not_found",
+                status=404,
+            )
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        if (
+            self._agent_federation_enabled
+            and self._federation_registry is not None
+            and self._federation_store is not None
+        ):
+            return None
+        return web.json_response(
+            _openai_error(
+                "Central agent federation is disabled in config.yaml.",
+                code="agent_federation_disabled",
+            ),
+            status=403,
+        )
+
+    @staticmethod
+    def _federation_error(
+        message: str,
+        *,
+        code: str,
+        status: int,
+        evidence: Optional[Dict[str, Any]] = None,
+    ) -> "web.Response":
+        payload = _openai_error(message, code=code)
+        if evidence:
+            payload["evidence"] = evidence
+        return web.json_response(payload, status=status)
+
+    def _federation_caller(self, request: "web.Request") -> tuple[Optional[str], Optional["web.Response"]]:
+        from gateway.federation import FederationConfigError, validate_caller
+
+        try:
+            return validate_caller(request.headers.get("X-Hermes-Caller-Id")), None
+        except FederationConfigError as exc:
+            return None, self._federation_error(
+                str(exc), code="invalid_caller_id", status=400
+            )
+
+    @staticmethod
+    def _federation_evidence(placement) -> Dict[str, Any]:
+        return {
+            "agentId": placement.agent_id,
+            "nodeId": placement.node_id,
+            "profileId": placement.profile_id,
+        }
+
+    async def _dispatch_local_agent_run(
+        self, profile_id: str, payload: Dict[str, Any]
+    ) -> tuple[int, Dict[str, Any]]:
+        """Start the existing /v1/runs lifecycle inside an assigned profile."""
+        from hermes_cli.profiles import profile_exists
+
+        if not profile_exists(profile_id):
+            return 503, {
+                "error": {
+                    "message": f"Assigned local profile is unavailable: {profile_id}",
+                    "code": "assigned_profile_unavailable",
+                }
+            }
+
+        class _InternalRunRequest:
+            headers: Dict[str, str] = {}
+
+            async def json(self):
+                return payload
+
+        reservation = {"active": True}
+        reservation_token = _api_agent_request_reservation.set(reservation)
+        profile_token = _api_request_profile.set(profile_id)
+        self._pending_agent_requests += 1
+        try:
+            with self._profile_scope(profile_id):
+                # The public decorator performs caller authentication. This is
+                # an already-authenticated in-process dispatch, so call the
+                # wrapped lifecycle while retaining its drain reservation.
+                response = await self._handle_runs.__wrapped__(
+                    self, _InternalRunRequest()
+                )
+        finally:
+            if reservation["active"]:
+                reservation["active"] = False
+                self._pending_agent_requests = max(0, self._pending_agent_requests - 1)
+            _api_request_profile.reset(profile_token)
+            _api_agent_request_reservation.reset(reservation_token)
+        try:
+            data = json.loads(response.text)
+        except Exception:
+            data = {"error": {"message": "Local runtime returned invalid JSON"}}
+        return response.status, data
+
+    async def _peer_json_request(
+        self,
+        node,
+        method: str,
+        url: str,
+        *,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> tuple[int, Dict[str, Any]]:
+        import aiohttp
+
+        token = node.token()
+        if not token:
+            raise ConnectionError(f"No runtime token is configured for node {node.node_id}")
+        timeout = aiohttp.ClientTimeout(total=node.timeout_seconds)
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.request(method, url, json=payload, headers=headers) as response:
+                try:
+                    data = await response.json()
+                except Exception as exc:
+                    raise ConnectionError(
+                        f"Node {node.node_id} returned a non-JSON response"
+                    ) from exc
+                return response.status, data
+
+    async def _handle_agent_runs(self, request: "web.Request") -> "web.Response":
+        gate = self._agent_federation_gate(request)
+        if gate is not None:
+            return gate
+        caller_id, caller_error = self._federation_caller(request)
+        if caller_error is not None:
+            return caller_error
+        body, body_error = await self._read_json_body(request)
+        if body_error is not None:
+            return body_error
+
+        from gateway.federation import (
+            FederationConfigError,
+            IdempotencyConflict,
+            Placement,
+            public_run,
+            request_digest,
+            runtime_payload,
+            validate_command,
+        )
+
+        registry = self._federation_registry
+        store = self._federation_store
+        try:
+            command_id = validate_command(body.get("commandId"))
+            if not body.get("input"):
+                raise FederationConfigError("input is required")
+            if body.get("metadata") is not None and not isinstance(body.get("metadata"), dict):
+                raise FederationConfigError("metadata must be an object")
+        except FederationConfigError as exc:
+            return self._federation_error(str(exc), code="invalid_agent_run", status=400)
+
+        existing = await asyncio.to_thread(
+            store.get_by_command, caller_id=caller_id, command_id=command_id
+        )
+        if existing is not None:
+            persisted_placement = Placement(
+                agent_id=existing["agent_id"],
+                node_id=existing["node_id"],
+                profile_id=existing["profile_id"],
+                preset_id=existing.get("preset_id"),
+            )
+            if request_digest(body, persisted_placement) != existing["request_digest"]:
+                return self._federation_error(
+                    "The caller and commandId were already used with a different payload.",
+                    code="idempotency_conflict",
+                    status=409,
+                    evidence=self._federation_evidence(persisted_placement),
+                )
+            if existing.get("status") == "dispatching" and not existing.get("remote_run_id"):
+                return self._federation_error(
+                    "The prior dispatch outcome is unknown; Hermes will not risk duplicate execution.",
+                    code="dispatch_outcome_unknown",
+                    status=503,
+                    evidence={
+                        **self._federation_evidence(persisted_placement),
+                        "runId": existing["run_id"],
+                    },
+                )
+            return web.json_response(public_run(existing, idempotent=True), status=200)
+
+        placement = registry.resolve(body.get("agentId"))
+        if placement is None:
+            return self._federation_error(
+                "Unknown or invalid logical agentId.", code="agent_not_found", status=404
+            )
+        try:
+            payload = runtime_payload(body, registry.instructions(placement.preset_id))
+        except FederationConfigError as exc:
+            return self._federation_error(str(exc), code="invalid_agent_run", status=400)
+
+        node = registry.node(placement.node_id)
+        if node is None or (node.kind == "peer" and (not node.base_url or not node.token())):
+            return self._federation_error(
+                f"Assigned node is unavailable: {placement.node_id}",
+                code="assigned_node_unavailable",
+                status=503,
+                evidence=self._federation_evidence(placement),
+            )
+
+        digest = request_digest(body, placement)
+        try:
+            record, claimed = await asyncio.to_thread(
+                store.claim,
+                caller_id=caller_id,
+                command_id=command_id,
+                request_digest=digest,
+                placement=placement,
+            )
+        except IdempotencyConflict:
+            return self._federation_error(
+                "The caller and commandId were already used with a different payload.",
+                code="idempotency_conflict",
+                status=409,
+                evidence=self._federation_evidence(placement),
+            )
+        if not claimed:
+            if record.get("status") == "dispatching" and not record.get("remote_run_id"):
+                return self._federation_error(
+                    "The prior dispatch outcome is unknown; Hermes will not risk duplicate execution.",
+                    code="dispatch_outcome_unknown",
+                    status=503,
+                    evidence={
+                        **self._federation_evidence(placement),
+                        "runId": record["run_id"],
+                    },
+                )
+            return web.json_response(public_run(record, idempotent=True), status=200)
+
+        try:
+            if node.kind == "local":
+                upstream_status, upstream = await self._dispatch_local_agent_run(
+                    placement.profile_id, payload
+                )
+            else:
+                upstream_status, upstream = await self._peer_json_request(
+                    node, "POST", node.run_url(placement.profile_id), payload=payload
+                )
+        except (OSError, asyncio.TimeoutError) as exc:
+            error = _redact_api_error_text(exc)
+            await asyncio.to_thread(
+                store.update,
+                record["run_id"],
+                status="dispatching",
+                failure_class="dispatch_outcome_unknown",
+                error=error,
+            )
+            return self._federation_error(
+                "Assigned node dispatch outcome is unknown; Hermes will not risk duplicate execution.",
+                code="dispatch_outcome_unknown",
+                status=503,
+                evidence={**self._federation_evidence(placement), "runId": record["run_id"]},
+            )
+
+        remote_run_id = upstream.get("run_id") if isinstance(upstream, dict) else None
+        if upstream_status not in {200, 201, 202} or not isinstance(remote_run_id, str):
+            failure_class = (
+                "assigned_node_auth_failed"
+                if upstream_status in {401, 403}
+                else "assigned_profile_unavailable"
+                if upstream_status == 404
+                else "dispatch_rejected"
+            )
+            error_message = _redact_api_error_text(
+                json.dumps(upstream.get("error", upstream), sort_keys=True)[:2000]
+            )
+            await asyncio.to_thread(
+                store.update,
+                record["run_id"],
+                status="failed",
+                failure_class=failure_class,
+                error=error_message,
+            )
+            return self._federation_error(
+                "Assigned runtime rejected the run.",
+                code=failure_class,
+                status=502 if upstream_status not in {404} else 503,
+                evidence={**self._federation_evidence(placement), "runId": record["run_id"]},
+            )
+
+        record = await asyncio.to_thread(
+            store.update,
+            record["run_id"],
+            remote_run_id=remote_run_id,
+            status=upstream.get("status") or "started",
+        )
+        return web.json_response(public_run(record), status=202)
+
+    async def _federation_record_for_request(self, request: "web.Request"):
+        caller_id, caller_error = self._federation_caller(request)
+        if caller_error is not None:
+            return None, caller_error
+        record = await asyncio.to_thread(
+            self._federation_store.get,
+            request.match_info["run_id"],
+            caller_id=caller_id,
+        )
+        if record is None:
+            return None, self._federation_error(
+                "Agent run not found.", code="agent_run_not_found", status=404
+            )
+        return record, None
+
+    async def _handle_get_agent_run(self, request: "web.Request") -> "web.Response":
+        gate = self._agent_federation_gate(request)
+        if gate is not None:
+            return gate
+        record, error = await self._federation_record_for_request(request)
+        if error is not None:
+            return error
+        from gateway.federation import public_run
+
+        if not record.get("remote_run_id"):
+            return web.json_response(public_run(record))
+
+        if record.get("status") in {"completed", "failed", "cancelled"}:
+            return web.json_response(public_run(record))
+        node = self._federation_registry.node(record["node_id"])
+        if node is None and (record.get("output_json") or record.get("error")):
+            return web.json_response(public_run(record))
+        try:
+            if node and node.kind == "local":
+                upstream = self._run_statuses.get(record["remote_run_id"])
+                if upstream is None:
+                    raise LookupError("Local run state is unavailable")
+                upstream_status = 200
+            elif node:
+                suffix = f"/{quote(record['remote_run_id'], safe='')}"
+                upstream_status, upstream = await self._peer_json_request(
+                    node, "GET", node.run_url(record["profile_id"], suffix)
+                )
+            else:
+                raise ConnectionError("Assigned node is no longer configured")
+        except (OSError, asyncio.TimeoutError, LookupError) as exc:
+            return self._federation_error(
+                _redact_api_error_text(exc),
+                code="run_state_unavailable",
+                status=503,
+                evidence={
+                    "runId": record["run_id"],
+                    "remoteRunId": record["remote_run_id"],
+                    "nodeId": record["node_id"],
+                    "profileId": record["profile_id"],
+                },
+            )
+        if upstream_status != 200 or not isinstance(upstream, dict):
+            return self._federation_error(
+                "Assigned runtime did not return run status.",
+                code="run_state_unavailable",
+                status=502,
+            )
+        status = str(upstream.get("status") or record["status"])
+        durable_fields: Dict[str, Any] = {"status": status}
+        if "output" in upstream:
+            durable_fields["output_json"] = json.dumps(upstream["output"])
+        if "usage" in upstream:
+            durable_fields["usage_json"] = json.dumps(upstream["usage"])
+        if upstream.get("error"):
+            durable_fields["error"] = _redact_api_error_text(upstream["error"])
+            durable_fields["failure_class"] = str(
+                upstream.get("failureClass") or "runtime_failed"
+            )
+        record = await asyncio.to_thread(
+            self._federation_store.update, record["run_id"], **durable_fields
+        )
+        return web.json_response(public_run(record))
+
+    @staticmethod
+    def _centralize_federation_event(event: Dict[str, Any], record: Dict[str, Any]) -> Dict[str, Any]:
+        translated = dict(event)
+        translated.pop("run_id", None)
+        translated.update(
+            {
+                "runId": record["run_id"],
+                "remoteRunId": record["remote_run_id"],
+                "nodeId": record["node_id"],
+                "profileId": record["profile_id"],
+            }
+        )
+        return translated
+
+    @classmethod
+    def _federation_proxy_error_frame(
+        cls, record: Dict[str, Any], message: str
+    ) -> bytes:
+        return _sse_frame(
+            cls._centralize_federation_event(
+                {
+                    "event": "run.proxy_failed",
+                    "failureClass": "run_events_unavailable",
+                    "error": _redact_api_error_text(message),
+                },
+                record,
+            )
+        )
+
+    async def _handle_agent_run_events(self, request: "web.Request") -> "web.StreamResponse":
+        gate = self._agent_federation_gate(request)
+        if gate is not None:
+            return gate
+        record, error = await self._federation_record_for_request(request)
+        if error is not None:
+            return error
+        node = self._federation_registry.node(record["node_id"])
+        if not node or not record.get("remote_run_id"):
+            return self._federation_error(
+                "Run event source is unavailable.", code="run_events_unavailable", status=503
+            )
+
+        response = web.StreamResponse(
+            headers={
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            }
+        )
+        await response.prepare(request)
+        if node.kind == "local":
+            queue = self._run_streams.get(record["remote_run_id"])
+            if queue is None:
+                await response.write(
+                    self._federation_proxy_error_frame(
+                        record, "Local run event source is unavailable."
+                    )
+                )
+                return response
+            terminal_seen = False
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=30.0)
+                except asyncio.TimeoutError:
+                    await response.write(b": keepalive\n\n")
+                    continue
+                if event is None:
+                    if not terminal_seen:
+                        await response.write(
+                            self._federation_proxy_error_frame(
+                                record, "Local run event stream closed before a terminal event."
+                            )
+                        )
+                    break
+                terminal_seen = terminal_seen or event.get("event") in {
+                    "run.completed",
+                    "run.failed",
+                    "run.cancelled",
+                }
+                translated = self._centralize_federation_event(event, record)
+                await response.write(_sse_frame(translated))
+            return response
+
+        import aiohttp
+
+        token = node.token()
+        if not token:
+            await response.write(
+                self._federation_proxy_error_frame(
+                    record, "Assigned node token is unavailable."
+                )
+            )
+            return response
+        suffix = f"/{quote(record['remote_run_id'], safe='')}/events"
+        timeout = aiohttp.ClientTimeout(
+            total=0, sock_read=node.event_read_timeout_seconds
+        )
+        headers = {"Authorization": f"Bearer {token}", "Accept": "text/event-stream"}
+        terminal_seen = False
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(
+                    node.run_url(record["profile_id"], suffix), headers=headers
+                ) as upstream:
+                    if upstream.status != 200:
+                        await response.write(
+                            self._federation_proxy_error_frame(
+                                record,
+                                f"Assigned runtime event endpoint returned HTTP {upstream.status}.",
+                            )
+                        )
+                        return response
+                    async for line in upstream.content:
+                        if not line.startswith(b"data: "):
+                            await response.write(line)
+                            continue
+                        try:
+                            event = json.loads(line[6:])
+                            terminal_seen = terminal_seen or event.get("event") in {
+                                "run.completed",
+                                "run.failed",
+                                "run.cancelled",
+                            }
+                            event = self._centralize_federation_event(event, record)
+                            await response.write(_sse_frame(event))
+                        except Exception:
+                            await response.write(
+                                self._federation_proxy_error_frame(
+                                    record, "Assigned runtime emitted an invalid event frame."
+                                )
+                            )
+                            return response
+            if not terminal_seen:
+                await response.write(
+                    self._federation_proxy_error_frame(
+                        record, "Assigned runtime event stream closed before a terminal event."
+                    )
+                )
+        except Exception as exc:
+            logger.warning(
+                "Federated event proxy failed for run=%s node=%s: %s",
+                record["run_id"],
+                record["node_id"],
+                type(exc).__name__,
+            )
+            with suppress(Exception):
+                await response.write(
+                    self._federation_proxy_error_frame(
+                        record, "Assigned runtime event transport failed."
+                    )
+                )
+        return response
+
+    async def _handle_stop_agent_run(self, request: "web.Request") -> "web.Response":
+        gate = self._agent_federation_gate(request)
+        if gate is not None:
+            return gate
+        record, error = await self._federation_record_for_request(request)
+        if error is not None:
+            return error
+        node = self._federation_registry.node(record["node_id"])
+        remote_run_id = record.get("remote_run_id")
+        if not node or not remote_run_id:
+            return self._federation_error(
+                "Assigned run is unavailable for stop.", code="run_stop_unavailable", status=503
+            )
+        if node.kind == "local":
+            agent = self._active_run_agents.get(remote_run_id)
+            task = self._active_run_tasks.get(remote_run_id)
+            if agent is None and task is None:
+                return self._federation_error(
+                    "Local run is no longer active.", code="run_not_active", status=409
+                )
+            self._set_run_status(remote_run_id, "stopping", last_event="run.stopping")
+            self._stopping_run_ids.add(remote_run_id)
+            if agent is not None:
+                with suppress(Exception):
+                    request_hard_interrupt(agent, "Stop requested via central agent API")
+                _reap_disconnected_agent_processes(
+                    agent, source="central_agent_run_stop"
+                )
+            upstream_status, upstream = 200, {"status": "stopping"}
+        else:
+            suffix = f"/{quote(remote_run_id, safe='')}/stop"
+            try:
+                upstream_status, upstream = await self._peer_json_request(
+                    node, "POST", node.run_url(record["profile_id"], suffix)
+                )
+            except (OSError, asyncio.TimeoutError) as exc:
+                return self._federation_error(
+                    _redact_api_error_text(exc), code="run_stop_unavailable", status=503
+                )
+        if upstream_status not in {200, 202}:
+            return self._federation_error(
+                "Assigned runtime rejected stop.", code="run_stop_rejected", status=502
+            )
+        status = str(upstream.get("status") or "stopping")
+        record = await asyncio.to_thread(
+            self._federation_store.update, record["run_id"], status=status
+        )
+        from gateway.federation import public_run
+
+        return web.json_response(public_run(record))
+
+    # ------------------------------------------------------------------
     # /v1/runs — structured event streaming
     # ------------------------------------------------------------------
 
@@ -8614,6 +9240,16 @@ class APIServerAdapter(BasePlatformAdapter):
             except Exception:
                 logger.debug(
                     "Failed to close response store for %s", self.name, exc_info=True,
+                )
+        federation_store = getattr(self, "_federation_store", None)
+        if federation_store is not None:
+            try:
+                federation_store.close()
+            except Exception:
+                logger.debug(
+                    "Failed to close federation run store for %s",
+                    self.name,
+                    exc_info=True,
                 )
         try:
             if self._site:
